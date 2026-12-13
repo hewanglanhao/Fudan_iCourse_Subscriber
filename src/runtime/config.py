@@ -3,6 +3,7 @@ from datetime import date
 
 STUDENT_ID = os.environ.get("StuId", "")
 PASSWORD = os.environ.get("UISPsw", "")
+TOTP_SECRET = os.environ.get("UIS_TOTP_SECRET", "").strip()
 
 
 def _parse_date_env(name: str) -> date | None:
@@ -45,15 +46,15 @@ MODEL_PROVIDERS: list[dict] = [
         "base_url_env": "DASHSCOPE_BASE_URL",
         "default_base_url": "https://api-inference.modelscope.cn/v1/",
         "models": [
-            "deepseek-ai/DeepSeek-V4-Pro",
-            "deepseek-ai/DeepSeek-V4-Flash"
+            "deepseek-ai/DeepSeek-V4-Pro-0813",
+            "deepseek-ai/DeepSeek-V4.1-Flash"
         ],
     },
     {
         "name": "deepseek",
         "api_key_env": "DEEPSEEK_API_KEY",
         "base_url_env": "DEEPSEEK_BASE_URL",
-        "default_base_url": "https://api.deepseek.com",
+        "default_base_url": "https://api.deepseek.com/v1",
         "models": [
             "deepseek-v4-flash"
         ],
@@ -178,12 +179,11 @@ VIDEO_DOWNLOAD_CONCURRENCY = int(
     os.environ.get("VIDEO_DOWNLOAD_CONCURRENCY", "2")
 )
 
-# Resummarize phase opt-in.  Re-running OCR + LLM on every old lecture is
-# expensive (each lecture ~ a minute of LLM + 30 OCR calls); we don't want
-# every nightly run paying that cost.  Set RESUMMARIZE_OLD=1 to enable for
-# a one-shot manual workflow run.  Default off.
-RESUMMARIZE_OLD_ENABLED = os.environ.get("RESUMMARIZE_OLD", "").strip() in (
-    "1", "true", "yes", "on",
+# 是否优先使用 iCourse 官方字幕（跳过 ASR 转录）。默认优先视频；
+# 视频 URL 缺失时无论此项设置如何，均尝试以官方字幕兜底。
+USE_OFFICIAL_TRANSCRIPT = (
+    os.environ.get("USE_OFFICIAL_TRANSCRIPT", "").strip().lower()
+    in ("1", "true", "yes")
 )
 
 # 监控的课程 ID 列表
@@ -196,6 +196,11 @@ COURSE_IDS = [
 # Optional cutoff: when set, only lectures strictly after this date are
 # summarized and emailed.  Example: LECTURE_AFTER_DATE=2026-05-17.
 LECTURE_AFTER_DATE = _parse_date_env("LECTURE_AFTER_DATE")
+
+# Upgrade only summaries explicitly marked as pre-PPT by older releases.
+RESUMMARIZE_OLD_ENABLED = os.environ.get("RESUMMARIZE_OLD", "").strip().lower() in (
+    "1", "true", "yes", "on",
+)
 
 # 学期级课程目录爬取（已弃用 — main.py 现在自动发现所有学期）。
 # 保留此变量仅用于兼容老部署环境，新部署无需设置。

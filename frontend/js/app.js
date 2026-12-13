@@ -246,17 +246,23 @@ async function _loadFromLegacyBlob(manifest, owner, repo, secrets, token) {
 document.addEventListener("alpine:init", () => {
   Alpine.data("app", () => ({
     view: "loading", error: null, loadingMsg: "",
+    agent: null, agentError: "",
     toast: null, toastType: "success",
     courses: [], lectures: [],
     currentCourse: null, currentLecture: null,
     currentPptPages: [],
     detailView: "summary",
     searchQuery: "", searchResults: [],
+    searchCourseFilterQuery: "", searchSelectedCourseIds: [],
+    searchCourseOpen: false,
+    searchPage: 1, searchHasMore: false,
+    searchDomains: { summary: true, transcript: true, ocr: true },
     commitSha: null,
     setup: { token: "", stuid: "", uispsw: "" },
     setupError: "", setupTesting: false,
     settingsForm: {}, showSecrets: {},
     exportDialogOpen: false, exportSelection: {}, exportingPdf: false,
+    deleteDialogOpen: false, deleteSelection: {}, deletingCourses: false,
     repoOwner: "", repoName: "", dataBranch: "data",
     _history: [],
     /* Subscriptions editor state — three-column layout:
@@ -276,11 +282,14 @@ document.addEventListener("alpine:init", () => {
     _subsSubscribedCache: [], _subsSingleRunCache: [], _subsDeptCache: [],
     _subsFilterTimer: null, _deptFilterTimer: null,
     subsSaving: false, subsError: "",
+    subsLoading: false, subsStale: false,
     singleRunTriggering: false,
+    singleRunUseOfficial: false,
     /* Per-browser pinned-courses set, lazily synced to localStorage. */
     starred: _loadStarred(),
 
     async init() {
+      this._loadAgent();
       const detected = ICS.github.detectRepo();
       const s = _loadSettings();
       this.repoOwner = s.owner || (detected?.owner ?? "");
@@ -290,6 +299,19 @@ document.addEventListener("alpine:init", () => {
       if (!creds) { this.view = "setup"; return; }
       await this._loadDB(creds);
     },
+
+    async _loadAgent() {
+      try {
+        const { makeAgentUI } = await import("./agent-ui.js");
+        this.agent = await makeAgentUI(this);
+        this.agent.connectMedia();
+      } catch (error) {
+        console.error(error);
+        this.agentError = "无法载入课程问答。请刷新页面后重试。";
+      }
+    },
+
+    openAgent() { this.navigate("agent"); },
 
     async _loadDB(creds) {
       this.view = "loading"; this.error = null;
@@ -324,11 +346,8 @@ document.addEventListener("alpine:init", () => {
           );
         }
 
-        var sorted = this._sortCoursesByStar(ICS.db.getCourses());
-        this.courses = sorted;
+        this.courses = this._sortCoursesByStar(ICS.db.getCourses());
         this.view = "courses";
-        var self = this;
-        this.$nextTick(function () { self.courses = self._sortCoursesByStar(self.courses); });
       } catch (e) {
         this.error = e.message;
         this.view = "error";
@@ -337,10 +356,12 @@ document.addEventListener("alpine:init", () => {
 
     navigate(view, params) {
       params = params || {};
-      this._history.push({ view: this.view, courseId: this.currentCourse?.course_id, lectureId: this.currentLecture?.sub_id });
+      this._history.push({ view: this.view, courseId: this.currentCourse?.course_id,
+        lectureId: this.currentLecture?.sub_id, detailView: this.detailView });
       this._go(view, params);
     },
     _go(view, params) {
+      this.agent?.rememberReading();
       params = params || {};
       this.error = null;
       if (view === "courses") {
@@ -355,7 +376,21 @@ document.addEventListener("alpine:init", () => {
         this.currentPptPages = this.currentLecture
           ? ICS.db.getPptPages(this.currentLecture.sub_id)
           : [];
-        this.detailView = "summary";
+        // Opening from search lands here without a matching course context;
+        // load the lecture's own course so prev/next nav + the lectures list
+        // (used by _currentLectureIndex) are correct rather than stale/empty.
+        if (this.currentLecture) {
+          var cid = String(this.currentLecture.course_id);
+          if (!this.currentCourse || String(this.currentCourse.course_id) !== cid) {
+            this.currentCourse =
+              this.courses.find((x) => String(x.course_id) === cid)
+              || { course_id: cid,
+                   title: this.currentLecture.course_title || "",
+                   teacher: this.currentLecture.teacher || "" };
+            this.lectures = ICS.db.getLectures(cid);
+          }
+        }
+        this.detailView = params.detailView ?? "summary";
       }
       this.view = view;
       if (view !== "lectures") this.exportDialogOpen = false;
@@ -373,16 +408,17 @@ document.addEventListener("alpine:init", () => {
     },
     goBack() {
       const p = this._history.pop();
-      if (p) this._go(p.view, { courseId: p.courseId, subId: p.lectureId });
+      if (p) this._go(p.view, { courseId: p.courseId, subId: p.lectureId, detailView: p.detailView });
       else this._go("courses");
     },
 
     openCourse(id) { this.navigate("lectures", { courseId: id }); },
-    openLecture(id) { this.navigate("detail", { subId: id }); },
+    openLecture(id, detailView) { this.navigate("detail", { subId: id, detailView }); },
 
     /* Prev/next within the current course's lecture list.  Lectures are
-       ordered ascending by sub_id (matches the lectures view), so "prev"
-       is the lecture at index-1 and "next" is at index+1. */
+       ordered chronologically (parsed from sub_title; see db.js
+       _lectureOrderKey), matching the lectures view, so "prev" is the
+       lecture at index-1 and "next" is at index+1. */
     _currentLectureIndex() {
       if (!this.currentLecture || !this.lectures) return -1;
       return this.lectures.findIndex(
@@ -534,12 +570,6 @@ document.addEventListener("alpine:init", () => {
           lines.push(lec.summary);
           lines.push("");
         }
-        if (lec.transcript) {
-          lines.push("### 转录文本");
-          lines.push("");
-          lines.push(lec.transcript);
-          lines.push("");
-        }
         lines.push("---");
         lines.push("");
       }
@@ -554,12 +584,119 @@ document.addEventListener("alpine:init", () => {
       }
     },
 
+    getDeletableLectures() {
+      return (this.lectures || []).filter((lec) => lec.state === "ready");
+    },
+    openDeleteDialog() {
+      const list = this.getDeletableLectures();
+      if (!list.length) { this._toast("没有可删除的课次", "error"); return; }
+      this.deleteSelection = {};
+      list.forEach((lec) => { this.deleteSelection[lec.sub_id] = false; });
+      this.deleteDialogOpen = true;
+    },
+    closeDeleteDialog() {
+      if (this.deletingCourses) return;
+      this.deleteDialogOpen = false;
+    },
+    toggleDeleteLecture(subId, checked) { this.deleteSelection[subId] = !!checked; },
+    setDeleteAll(checked) {
+      this.getDeletableLectures().forEach((lec) => { this.deleteSelection[lec.sub_id] = !!checked; });
+    },
+    isDeleteAllSelected() {
+      const list = this.getDeletableLectures();
+      return list.length > 0 && list.every((lec) => this.deleteSelection[lec.sub_id]);
+    },
+    selectedDeleteCount() {
+      return this.getDeletableLectures().filter((lec) => this.deleteSelection[lec.sub_id]).length;
+    },
+    async confirmDelete() {
+      if (this.deletingCourses) return;
+      const selected = this.getDeletableLectures().filter(
+        (lec) => this.deleteSelection[lec.sub_id]
+      );
+      if (!selected.length) {
+        this._toast("请至少选择一节课程", "error");
+        return;
+      }
+      const creds = _loadCreds();
+      if (!creds?.token) {
+        this._toast("未登录或 PAT 缺失", "error");
+        return;
+      }
+      this.deletingCourses = true;
+      try {
+        var currentCid = this.currentCourse ? String(this.currentCourse.course_id) : null;
+        var selectedSubIds = selected.map(function (l) { return String(l.sub_id); });
+
+        await ICS.github.triggerDeleteWorkflow(
+          this.repoOwner, this.repoName, "main", creds.token,
+          [currentCid], selectedSubIds,
+        );
+        this.deleteDialogOpen = false;
+        this._toast("已触发删除 workflow，数据将在几分钟内从远端清除", "success");
+        setTimeout(() => { this._go("courses"); }, 1500);
+      } catch (e) {
+        this._toast(e?.message || "删除失败", "error");
+      } finally {
+        this.deletingCourses = false;
+      }
+    },
+
     _searchTimeout: null,
+    get searchCourseLabel() {
+      if (!this.searchSelectedCourseIds.length) return "全部课程";
+      return "已选" + this.searchSelectedCourseIds.length + "门";
+    },
+    get searchCourseOptionsFiltered() {
+      var q = (this.searchCourseFilterQuery || "").trim().toLowerCase();
+      var list = this.courses || [];
+      if (!q) return list;
+      return list.filter(function (c) {
+        var title = String(c?.title || "").toLowerCase();
+        var teacher = String(c?.teacher || "").toLowerCase();
+        var cid = String(c?.course_id || "").toLowerCase();
+        return title.indexOf(q) !== -1 || teacher.indexOf(q) !== -1 || cid.indexOf(q) !== -1;
+      });
+    },
+    toggleSearchCourse(courseId, checked) {
+      var cid = String(courseId);
+      var s = new Set(this.searchSelectedCourseIds.map(String));
+      if (checked) s.add(cid); else s.delete(cid);
+      this.searchSelectedCourseIds = Array.from(s);
+      this.doSearch();
+    },
     doSearch() {
       clearTimeout(this._searchTimeout);
       this._searchTimeout = setTimeout(() => {
-        this.searchResults = this.searchQuery.trim() ? ICS.db.searchSummaries(this.searchQuery) : [];
+        this._loadSearchResults(1);
       }, 300);
+    },
+    _loadSearchResults(page) {
+      if (!this.searchQuery.trim()) {
+        this.searchResults = [];
+        this.searchHasMore = false;
+        this.searchPage = 1;
+        return;
+      }
+      var result = ICS.db.searchSummaries(
+        this.searchQuery, this.searchSelectedCourseIds,
+        page, 50, this.searchDomains,
+      );
+      if (page <= 1) {
+        this.searchResults = result.results;
+      } else {
+        [].push.apply(this.searchResults, result.results);
+      }
+      this.searchPage = result.page;
+      this.searchHasMore = result.hasMore;
+    },
+    loadMore() {
+      this._loadSearchResults(this.searchPage + 1);
+    },
+    toggleSearchDomain(domain) {
+      this.searchDomains = Object.assign({}, this.searchDomains);
+      this.searchDomains[domain] = !this.searchDomains[domain];
+      this.doSearch();
     },
 
     async refresh() {
@@ -605,6 +742,7 @@ document.addEventListener("alpine:init", () => {
     },
 
     openSettings() {
+      this.agent?.openSettings();
       this.settingsForm = { ...(_loadCreds() || {}) };
       this.showSecrets = {};
       this.navigate("settings");
@@ -618,8 +756,14 @@ document.addEventListener("alpine:init", () => {
     },
     clearAllData() {
       if (!confirm("Clear all saved credentials?")) return;
+      this.agent?.clearCredentials();
       localStorage.removeItem(_LS + "creds");
       localStorage.removeItem(_LS + "settings");
+      localStorage.removeItem(_LS + "lastSubscribed");
+      for (var i = localStorage.length - 1; i >= 0; i--) {
+        var key = localStorage.key(i);
+        if (key && key.startsWith(_LS + "lastSubscribed:")) localStorage.removeItem(key);
+      }
       // Close the cached connection before deleting — Chrome/Firefox block
       // deleteDatabase indefinitely while any handle is still open.
       if (_idbPromise) {
@@ -632,7 +776,11 @@ document.addEventListener("alpine:init", () => {
     },
 
     // ── Subscriptions editor (three-column) ──────────────────────────
-    openSubscriptions() {
+    _subscriptionCacheKey() {
+      return _LS + "lastSubscribed:" + this.repoOwner.toLowerCase()
+        + "/" + this.repoName.toLowerCase();
+    },
+    async openSubscriptions() {
       try {
         this._go("subscriptions");
       } catch (e) {
@@ -658,28 +806,41 @@ document.addEventListener("alpine:init", () => {
       this._subsSingleRunCache = [];
       this._subsDeptCache = [];
       this.subsError = "";
-
-      // Load subscription (localStorage → meta table fallback)
+      this.subsLoading = true;
+      this.subsStale = false;
       this.subscribedIds = [];
       try {
-        var cached = JSON.parse(
-          localStorage.getItem(_LS + "lastSubscribed") || "null"
+        var creds = _loadCreds();
+        var info = await ICS.github.getCourseIdsSecretInfo(
+          this.repoOwner, this.repoName, creds.token,
         );
-        if (Array.isArray(cached)) this.subscribedIds = cached.map(String);
-      } catch {}
-      if (!this.subscribedIds.length) {
-        try { var metaRaw = ICS.db.getMeta("course_ids"); } catch (e) { metaRaw = null; }
-        if (metaRaw) {
-          this.subscribedIds = metaRaw.split(",")
-            .map(function (s) { return s.trim(); })
-            .filter(Boolean);
-          try {
-            localStorage.setItem(
-              _LS + "lastSubscribed",
-              JSON.stringify(this.subscribedIds),
-            );
-          } catch {}
+        var cached = null;
+        try { cached = JSON.parse(localStorage.getItem(this._subscriptionCacheKey()) || "null"); } catch {}
+        var metaRaw = ICS.db.getMeta("course_ids");
+        var syncedAt = ICS.db.getMeta("course_ids_synced_at");
+        // GitHub may round secret timestamps to seconds. Keep a small margin
+        // so a write near the workflow snapshot cannot look synchronized.
+        if (!info) {
+          this.subscribedIds = [];
+        } else if (cached && Array.isArray(cached.ids)
+                   && cached.updatedAt === info.updated_at) {
+          this.subscribedIds = cached.ids.map(String);
+        } else if (syncedAt && Date.parse(syncedAt) >= Date.parse(info.updated_at) + 2000) {
+          this.subscribedIds = (metaRaw || "").split(",").map(function(s) { return s.trim(); }).filter(Boolean);
+        } else {
+          this.subsStale = true;
+          this.subsError = "Secret 已更新，但数据库尚未同步当前订阅。请在 iCourse Check 工作流完成后刷新页面。";
         }
+        if (!this.subsStale) {
+          localStorage.setItem(this._subscriptionCacheKey(), JSON.stringify({
+            ids: this.subscribedIds, updatedAt: info?.updated_at || null,
+          }));
+        }
+      } catch (e) {
+        this.subsStale = true;
+        this.subsError = e?.message || "无法检查当前订阅";
+      } finally {
+        this.subsLoading = false;
       }
       this._refreshSubscribedCache();
       this._refreshSingleRunCache();
@@ -784,6 +945,7 @@ document.addEventListener("alpine:init", () => {
     },
     // ── Triangle-arrow operations ────────────────────────────────────
     moveToSubscribed() {
+      if (this.subsLoading || this.subsStale || this.subsSaving) return;
       var target = new Set(this.subscribedIds.map(String));
       var selected = this.subsSelMiddle;
       for (var i = 0; i < selected.length; i++) target.add(selected[i]);
@@ -792,6 +954,7 @@ document.addEventListener("alpine:init", () => {
       this._refreshSubscribedCache();
     },
     moveFromSubscribed() {
+      if (this.subsLoading || this.subsStale || this.subsSaving) return;
       var target = new Set(this.subscribedIds.map(String));
       var selected = this.subsSelLeft;
       for (var i = 0; i < selected.length; i++) target.delete(selected[i]);
@@ -817,7 +980,7 @@ document.addEventListener("alpine:init", () => {
     },
     // ── Save left column to GitHub Secret ────────────────────────────
     async saveSubscriptions() {
-      if (this.subsSaving) return;
+      if (this.subsSaving || this.subsLoading || this.subsStale) return;
       var creds = _loadCreds();
       if (!creds?.token) {
         this.subsError = "未登录或 PAT 缺失。";
@@ -829,20 +992,27 @@ document.addEventListener("alpine:init", () => {
       }
       this.subsSaving = true;
       this.subsError = "";
+      var savedIds = this.subscribedIds.slice();
       try {
         var written = await ICS.github.setCourseIdsSecret(
-          this.repoOwner, this.repoName, creds.token, this.subscribedIds,
-        );
-        this._toast(
-          "已保存 " + written.split(",").filter(Boolean).length + " 门课到 COURSE_IDS secret",
-          "success",
+          this.repoOwner, this.repoName, creds.token, savedIds,
         );
         try {
-          localStorage.setItem(
-            _LS + "lastSubscribed",
-            JSON.stringify(this.subscribedIds),
+          var info = await ICS.github.getCourseIdsSecretInfo(
+            this.repoOwner, this.repoName, creds.token,
           );
-        } catch {}
+          if (!info) throw new Error("COURSE_IDS Secret 写入后无法读取元数据");
+          localStorage.setItem(this._subscriptionCacheKey(), JSON.stringify({
+            ids: savedIds, updatedAt: info.updated_at,
+          }));
+          this._toast(
+            "已保存 " + written.split(",").filter(Boolean).length + " 门课到 COURSE_IDS secret",
+            "success",
+          );
+        } catch (e) {
+          this.subsStale = true;
+          this.subsError = "Secret 已写入，但无法核对本地记录。请在 iCourse Check 工作流完成后刷新页面。";
+        }
       } catch (e) {
         this.subsError = e?.message || "保存失败";
       } finally {
@@ -870,7 +1040,7 @@ document.addEventListener("alpine:init", () => {
         // than overloading the scheduled check workflow.
         await ICS.github.triggerSingleRunWorkflow(
           this.repoOwner, this.repoName, "main", creds.token,
-          this.singleRunIds,
+          this.singleRunIds, this.singleRunUseOfficial,
         );
         this._toast(
           "已触发单次运行，处理 " + this.singleRunIds.length + " 门课。请到 Actions 查看进度",
